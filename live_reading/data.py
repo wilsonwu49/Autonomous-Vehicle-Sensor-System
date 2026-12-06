@@ -32,7 +32,6 @@ with open(CFG_FILE) as f:
             if 'Done' not in resp:
                 raise RuntimeError("Radar rejected: " + line)
 
-cli.close()
 print("Radar configuration completed.")
 
 #Configure DCA
@@ -122,10 +121,8 @@ def initialize_fpga() -> socket.socket:
         
         for command in command_sequence[:5]:
             sock.sendto(create_command_packet(command), fpga_address)
-            print('sending command: ', command)
             try:
                 msg, server = sock.recvfrom(2048)
-                print(msg)
             except socket.timeout:
                 logger.warning(f"Timeout waiting for FPGA response on command {command}")
             time.sleep(0.1)
@@ -158,7 +155,6 @@ def create_command_packet(command_code: str) -> bytes:
 # Initialize system
 fpga_socket = initialize_fpga()
 
-fpga_socket.sendto(create_command_packet('6'), fpga_address)
 fpga_socket.close()
 
 print('Done with DCA config')
@@ -166,32 +162,31 @@ print('Done with DCA config')
 # Record Data
 
 dca = DCA1000()
-#dca.configure()
-#dca._send_command(CMD.CONFIG_FPGA_GEN_CMD_CODE)
-#dca._send_command(CMD.RECORD_START_CMD_CODE)
 
-cli = serial.Serial(CLI_PORT, 115200, timeout=1)
 cli.write(b'sensorStart\n')
 time.sleep(0.2)
 print(cli.read_all().decode(errors='ignore'))
 
 # try:
-for i in range(0, 10):
-    adc_data = dca.read(timeout=1)
+bin_file = "C:/Users/Chris/Desktop/dca_code/bin_file.bin"
 
-    print(np.shape(adc_data))
-    frame=dca.organize(adc_data, 192, 4, 256)
-    print(frame[0][0][0])
+with open(bin_file, "wb") as file:
+    for i in range(0, 10):
+        adc_data = dca.read(timeout=1)
+        file.write(adc_data.tobytes())
+        print(i, np.shape(adc_data))
 
-    bin_file = "C:/Users/Chris/Desktop/dca_code/bin_file.bin"
+        print(np.shape(adc_data))
+        frame=dca.organize(adc_data, 192, 4, 256)
+        print(frame[0][0][0])
 
-    with open(bin_file, "wb") as file:
-        file.write(frame.tobytes())
+    
 
-    time.sleep(1)
 
 cli.write(b'sensorStop\n')
 cli.close()
+dca.config_socket.sendto(create_command_packet('6'), fpga_address)
+dca.close()
 # finally:
     # cli.write(b'sensorStop\n')
     # cli.close()

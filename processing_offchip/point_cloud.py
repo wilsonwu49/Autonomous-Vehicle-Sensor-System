@@ -28,7 +28,7 @@ DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
 #     idle_us=7,
 #     ramp_end_us=22,
 #     chirps=192,
-# lowers range to 11.5m with 11.7cm bins, veloc to 14.4m with 0.45m/s
+# lowers range to 15m with 11.7cm bins, veloc to 14.4m with 0.45m/s
 CONFIG = SimpleNamespace(
 
     file="12_4_recording.bin",

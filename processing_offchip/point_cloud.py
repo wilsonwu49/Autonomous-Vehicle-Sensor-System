@@ -15,6 +15,8 @@ DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
 
 #current chipr makes it so the max speed is 2.6 and it will alias.
 # shorter chirps/less idle time = faster unambig speed
+
+# currently, objects must be 10-15cm apart to be solved as seperate points
 CONFIG = SimpleNamespace(
 
     file="12_4_recording.bin",
@@ -45,7 +47,7 @@ CONFIG = SimpleNamespace(
     angle="capon",           # "bartlett", "capon", or "fft"
     clutter="off",           # "on" or "off"
     cov_frames=10,            # frames pooled for covariance estimation
-    edge_bins=5,
+    edge_bins=10,
 
     # display / output
     polar="scan",            # "scan" or "pattern"
@@ -138,7 +140,7 @@ def setup(a):
         beam_az=np.arange(-90, 90.5, 0.5),
 
         #capon covariance history: the queue is the size of a.capon frames
-        history=deque(maxlen=max(1, a.capon_frames)),
+        history=deque(maxlen=max(1, a.cov_frames)),
     )
 
 # 1. read a frame
@@ -220,15 +222,26 @@ def doppler_phase(d, s):
 
 # fft method for angle estimation : this will be the worst, it is a spatial fft (in essence 12 point)
 # this is mostly for comparison
-def fft_angle(values, s):
-    rows, cols = s.Y - s.Y.min(), s.X - s.X.min()
+def fft_angle_spectrum(values, s):
+    rows = s.Y - s.Y.min()
+    cols = s.X - s.X.min()
     grid = np.zeros((rows.max() + 1, cols.max() + 1), dtype=complex)
     grid[rows, cols] = values
-    spectrum = np.abs(np.fft.fftshift(np.fft.fft2(grid, s=(32, 32))))
-    row, col = np.unravel_index(np.argmax(spectrum), spectrum.shape)
-    el = np.arcsin(s.sin_axis[row])
+
+    P = np.abs(np.fft.fftshift(np.fft.fft2(grid, s=(32, 32))))
+    row, col = np.unravel_index(np.argmax(P), P.shape)
+    el = np.arcsin(np.clip(s.sin_axis[row], -1, 1))
     az = np.arcsin(np.clip(s.sin_axis[col] / np.cos(el), -1, 1))
-    return az, el
+    return P, az, el
+
+
+# conventional (non-adaptive) spatial spectrum from the sample covariance
+def bartlett_spectrum(snaps, s):
+    R = snaps @ snaps.conj().T / snaps.shape[1]
+    RA = R @ s.A
+    P = np.sum(s.A.conj() * RA, axis=0).real
+    P = np.maximum(P, 0).reshape(s.EL.shape)
+    return P, R
 
 # capon method for angle estimation
 # uses the correlations between antenna measurements to suppress interference 
@@ -251,6 +264,19 @@ def local_peaks(P, floor_db=10):
     keep = (P >= neighbors) & (P >= P.max() / 10 ** (floor_db / 10))
     return list(zip(*np.nonzero(keep)))
 
+    # pick the local maximum nearest the FFT estimate. Fall back to global max
+    # if the local-peak threshold rejects every candidate
+def nearest_local_peak(P, guess, s):
+    peaks = local_peaks(P)
+    if not peaks:
+        peaks = [np.unravel_index(np.argmax(P), P.shape)]
+    g_az, g_el = np.degrees(guess)
+    r, c = min(
+        peaks,
+        key=lambda rc: (s.AZ[rc] - g_az) ** 2 + (s.EL[rc] - g_el) ** 2
+    )
+    return np.radians(s.AZ[r, c]), np.radians(s.EL[r, c])
+
 
 def capon_angle(snaps, guess, s):
     P, R = capon_spectrum(snaps, s)
@@ -260,15 +286,23 @@ def capon_angle(snaps, guess, s):
 
 
 def beam_patterns(R, az, el, s):
-    # Gain of the beamformer weights steered at (az, el), swept across azimuth at that elevation.
-    #   Capon:        w = R^-1 a0 / (a0^H R^-1 a0)  -> unit gain at a0, nulls on other energy in R
-    #   conventional: w = a0 / N                    -> plain delay-and-sum beam, same direction
+   # compare adaptive Capon weights with conventional delay-and-sum weights
     a0 = steering_vector(np.degrees(az), np.degrees(el), s.X, s.Y)[:, 0]
-    A = steering_vector(s.beam_az, np.full_like(s.beam_az, np.degrees(el)), s.X, s.Y)
-    w_capon = np.linalg.solve(R, a0)
+    A = steering_vector(
+        s.beam_az,
+        np.full_like(s.beam_az, np.degrees(el)),
+        s.X, s.Y
+    )
+
+    R_loaded = R + 1e-3 * np.trace(R).real / len(R) * np.eye(len(R))
+    w_capon = np.linalg.solve(R_loaded, a0)
     w_capon /= a0.conj() @ w_capon
+
     w_conv = a0 / len(a0)
-    to_db = lambda w: 10 * np.log10(np.abs(w.conj() @ A) ** 2 + 1e-12)
+
+    def to_db(w):
+        return 10 * np.log10(np.abs(w.conj() @ A) ** 2 + 1e-12)
+
     return to_db(w_capon), to_db(w_conv)
 
 # 5. CFAR
@@ -317,31 +351,58 @@ def point_cloud(frame, s):
 
 
 def process_frame(frame, s):
-    rfft = range_fft(to_virtual(frame, s))
+    # range FFT is retained before optional clutter removal so the range plot
+    # still shows stationary reflectors when clutter removal is enabled.
+    rfft_raw = range_fft(to_virtual(frame, s))
+    range_profile = 20 * np.log10(
+        np.mean(np.abs(rfft_raw), axis=(0, 1)) + 1e-12
+    )
+
+    rfft = rfft_raw
     if s.a.clutter == "on":
         rfft = clutter_removal(rfft)
     s.history.append(rfft)
+
     rd = doppler_fft(rfft)
     power_db = detection_matrix(rd)
 
     loops, vel = s.d["loops"], s.d["vel_per_bin"]
-    points, maps = [], []
+    points, angle_results = [], []
+
     for d, b, snr in detect(power_db, s):
         comp = doppler_phase(d, s)
-        az, el = fft_angle(rd[d, :, b] * comp, s)
-        if s.a.angle == "capon":
-            snaps = np.concatenate([h[:, :, b].T for h in s.history], axis=1) * comp[:, None]
-            az, el, P, R = capon_angle(snaps, (az, el), s)
-            maps.append((snr, b, P, az, el, R))
+
+        # FFT provides a fast initial direction estimate for every detection.
+        fft_P, fft_az, fft_el = fft_angle_spectrum(rd[d, :, b] * comp, s)
+        guess = (fft_az, fft_el)
+
+        # Pool this range bin across recent frames to estimate spatial
+        # covariance. Each column is one antenna snapshot.
+        snaps = np.concatenate(
+            [h[:, :, b].T for h in s.history], axis=1
+        ) * comp[:, None]
+        R = snaps @ snaps.conj().T / snaps.shape[1]
+
+        if s.a.angle == "fft":
+            az, el, P = fft_az, fft_el, fft_P
+        elif s.a.angle == "bartlett":
+            P, R = bartlett_spectrum(snaps, s)
+            az, el = nearest_local_peak(P, guess, s)
+        else:  # capon
+            az, el, P, R = capon_angle(snaps, guess, s)
+
         x, y, z = to_xyz(b * s.d["range_per_bin"], az, el)
         v = (d - loops // 2) * vel if vel else d - loops // 2
         points.append([x, y, z, v, snr])
-    best = max(maps, key=lambda m: m[0]) if maps else None
-    return np.array(points).reshape(-1, 5), power_db, best
+
+        # Keep the angle spectrum and covariance for the strongest detection.
+        angle_results.append((snr, b, P, az, el, R))
+
+    best = max(angle_results, key=lambda item: item[0]) if angle_results else None
+    return np.array(points).reshape(-1, 5), power_db, range_profile, best
 
 
 # display
-
 def make_figure(s):
     rmax = s.a.samples * s.d["range_per_bin"]
     loops, vel = s.d["loops"], s.d["vel_per_bin"]
@@ -351,104 +412,171 @@ def make_figure(s):
     v_label = "Radial velocity (m/s)" if vel else "Doppler bin"
     color = dict(cmap="Blues", vmin=0, vmax=50, edgecolors="k")
 
-    fig = plt.figure(figsize=(17, 9))
+    fig = plt.figure(figsize=(18, 10))
     lay = fig.add_gridspec(2, 3)
-    f = SimpleNamespace(fig=fig, ranges=ranges, color=color, title=fig.suptitle("", fontsize=14))
+    f = SimpleNamespace(
+        fig=fig, ranges=ranges, color=color,
+        title=fig.suptitle("", fontsize=14)
+    )
 
-    f.ax_top = fig.add_subplot(lay[0, 0])
-    f.top = f.ax_top.scatter([], [], c=[], **color)
-    f.ax_top.plot(0, 0, "k^", markersize=10)
-    f.ax_top.set(xlim=(-rmax / 2, rmax / 2), ylim=(0, rmax), xlabel="Sideways x (m)",
-                 ylabel="Forward y (m)", title="Top-down", aspect="equal")
-    fig.colorbar(f.top, ax=f.ax_top, label="SNR (dB)")
+    # 1. 3D point cloud.
+    f.ax_3d = fig.add_subplot(lay[0, 1], projection="3d")
+    f.ax_3d.set(
+        xlim=(-rmax / 2, rmax / 2), ylim=(0, rmax),
+        zlim=(-rmax / 3, rmax / 3),
+        xlabel="x (m)", ylabel="y (m)", zlabel="z (m)",
+        title="3D point cloud"
+    )
 
-    f.ax_beam = fig.add_subplot(lay[0, 1], projection="polar")
+    # 2. Angle spectrum: same image artist is reused for FFT, Bartlett, Capon.
+    f.ax_angle = fig.add_subplot(lay[0, 2])
+    f.angle_image = f.ax_angle.imshow(
+        np.zeros((32, 32)), origin="lower", aspect="auto",
+        cmap="turbo", vmin=-30, vmax=0,
+        extent=[s.sin_axis[0], s.sin_axis[-1],
+                s.sin_axis[0], s.sin_axis[-1]]
+    )
+    f.angle_pick, = f.ax_angle.plot([], [], "wx", markersize=12, mew=2)
+    f.ax_angle.set(
+        xlabel="u = sin(azimuth) cos(elevation)",
+        ylabel="v = sin(elevation)",
+        title="FFT spatial spectrum"
+    )
+    fig.colorbar(f.angle_image, ax=f.ax_angle, label="Relative response (dB)")
+
+    # 4. range-Doppler map (velocity versus range).
+    f.ax_rd = fig.add_subplot(lay[1, 0])
+    f.heat = f.ax_rd.imshow(
+        np.zeros((s.a.samples, loops)), origin="lower", aspect="auto",
+        cmap="Blues",
+        extent=[v_axis[0] - step / 2, v_axis[-1] + step / 2, 0, rmax]
+    )
+    f.circles = f.ax_rd.scatter(
+        [], [], s=120, facecolors="none", edgecolors="red", linewidths=1.5
+    )
+    f.ax_rd.set(
+        xlabel=v_label, ylabel="Range (m)",
+        title="Range-Doppler map (red = detections)"
+    )
+    fig.colorbar(f.heat, ax=f.ax_rd, label="Magnitude (dB)")
+
+    # 5. range FFT magnitude profile.
+    f.ax_range = fig.add_subplot(lay[1, 1])
+    f.range_line, = f.ax_range.plot(ranges, np.zeros(s.a.samples))
+    f.ax_range.set(
+        xlim=(0, rmax), xlabel="Range (m)", ylabel="Magnitude (dB)",
+        title="Range FFT (mean across chirps and antennas)"
+    )
+    f.ax_range.grid(True)
+
+    # 6. Beam pattern: conventional versus adaptive Capon for the highest SNR target
+
+    # may need to show stearing active across the space for MITLL
+    f.ax_beam = fig.add_subplot(lay[1, 2], projection="polar")
     f.ax_beam.set_theta_zero_location("N")
-    f.ax_beam.set_theta_direction(-1)          # +azimuth to the right, like +x in the top-down view
+    f.ax_beam.set_theta_direction(-1)
     f.ax_beam.set_thetamin(-90)
     f.ax_beam.set_thetamax(90)
     f.ax_beam.set_rlim(-40, 10)
     f.ax_beam.set_rticks([-30, -20, -10, 0])
     theta = np.radians(s.beam_az)
-    f.beam_capon, = f.ax_beam.plot(theta, np.full_like(theta, np.nan), lw=2, label="Capon beam")
-    f.beam_conv, = f.ax_beam.plot(theta, np.full_like(theta, np.nan), "--", lw=1, color="gray",
-                                  label="conventional beam")
-    f.beam_pick, = f.ax_beam.plot([], [], "r-", lw=1.5, label="picked angle")
-    f.ax_beam.set_title("Beam (dB), strongest detection", pad=12)
-    f.ax_beam.legend(loc="lower center", bbox_to_anchor=(0.5, -0.15), ncol=3, fontsize=8)
-
-    f.ax_3d = fig.add_subplot(lay[0, 2], projection="3d")
-    f.ax_3d.set(xlim=(-rmax / 2, rmax / 2), ylim=(0, rmax), zlim=(-rmax / 3, rmax / 3),
-                xlabel="x (m)", ylabel="y (m)", zlabel="z (m)", title="3D")
-
-    f.ax_rd = fig.add_subplot(lay[1, 0])
-    f.heat = f.ax_rd.imshow(np.zeros((s.a.samples, loops)), origin="lower", aspect="auto", cmap="Blues",
-                            extent=[v_axis[0] - step / 2, v_axis[-1] + step / 2, 0, rmax])
-    f.circles = f.ax_rd.scatter([], [], s=120, facecolors="none", edgecolors="red", linewidths=1.5)
-    f.ax_rd.set(xlabel=v_label, ylabel="Range (m)", title="Range-Doppler (red = detections)")
-    fig.colorbar(f.heat, ax=f.ax_rd, label="dB")
-
-    f.ax_prof = fig.add_subplot(lay[1, 1])
-    f.signal, = f.ax_prof.plot(ranges, np.zeros(s.a.samples), label="zero-velocity row")
-    f.thresh, = f.ax_prof.plot(ranges, np.zeros(s.a.samples), "--", label="range CFAR threshold")
-    f.hits = f.ax_prof.scatter([], [], marker="x", s=80, color="red", zorder=3, label="detections")
-    f.ax_prof.set(xlim=(0, rmax), xlabel="Range (m)", ylabel="dB", title="Range profile, zero velocity")
-    f.ax_prof.legend(loc="upper right")
-    f.ax_prof.grid(True)
-
-    f.ax_cap = fig.add_subplot(lay[1, 2])
-    f.cap = f.ax_cap.imshow(np.zeros(s.EL.shape), origin="lower", aspect="auto", cmap="turbo",
-                            vmin=-30, vmax=0, extent=[-60.5, 60.5, -30.5, 30.5])
-    f.cap_pick, = f.ax_cap.plot([], [], "wx", markersize=12, mew=2)
-    f.ax_cap.set(xlabel="Azimuth (deg)", ylabel="Elevation (deg)", title="Capon, strongest detection")
-    fig.colorbar(f.cap, ax=f.ax_cap, label="dB")
+    f.beam_capon, = f.ax_beam.plot(
+        theta, np.full_like(theta, np.nan), lw=2, label="Capon adaptive"
+    )
+    f.beam_conv, = f.ax_beam.plot(
+        theta, np.full_like(theta, np.nan), "--", lw=1,
+        color="gray", label="Conventional"
+    )
+    f.beam_pick, = f.ax_beam.plot([], [], "r-", lw=1.5, label="Steered direction")
+    f.ax_beam.set_title("Array beam pattern", pad=12)
+    f.ax_beam.legend(
+        loc="lower center", bbox_to_anchor=(0.5, -0.18),
+        ncol=2, fontsize=8
+    )
 
     plt.tight_layout(rect=[0, 0, 1, 0.95])
     return f
 
-
 def draw(f, s, n):
-    points, power_db, best = process_frame(load_frame(s, n), s)
-    loops, vel = s.d["loops"], s.d["vel_per_bin"]
-    r = np.linalg.norm(points[:, :3], axis=1)
+    points, power_db, range_profile, best = process_frame(load_frame(s, n), s)
 
-    f.top.set_offsets(points[:, [0, 1]])
-    f.top.set_array(points[:, 4])
+    # recreate the 3D scatter each frame
     for old in list(f.ax_3d.collections):
         old.remove()
-    f.ax_3d.scatter(points[:, 0], points[:, 1], points[:, 2], c=points[:, 4], **f.color)
+    if len(points):
+        f.ax_3d.scatter(points[:, 0], points[:, 1], points[:, 2], c=points[:, 4], **f.color)
 
+    # range-doppler map and detection markers
     f.heat.set_data(power_db.T)
-    f.heat.set_clim(power_db.max() - 50, power_db.max())
-    f.circles.set_offsets(np.column_stack([points[:, 3], r]))
+    pmax = float(np.nanmax(power_db))
+    f.heat.set_clim(pmax - 50, pmax)
+    ranges_of_points = np.linalg.norm(points[:, :3], axis=1) if len(points) else np.array([])
+    f.circles.set_offsets(np.column_stack([points[:, 3], ranges_of_points])
+                          if len(points) else np.empty((0, 2)))
 
-    row = power_db[loops // 2]
-    threshold = cfar_noise(row, **RANGE_CFAR) + RANGE_CFAR["threshold_db"]
-    f.signal.set_ydata(row)
-    f.thresh.set_ydata(np.where(np.isinf(threshold), np.nan, threshold))
-    static = points[:, 3] == 0
-    bins = np.round(r[static] / s.d["range_per_bin"]).astype(int)
-    f.hits.set_offsets(np.column_stack([r[static], row[bins]]))
-    f.ax_prof.set_ylim(row.min() - 5, row.max() + 5)
+    # range FFT profile
+    f.range_line.set_ydata(range_profile)
+    lo, hi = float(np.min(range_profile)), float(np.max(range_profile))
+    if hi - lo < 1:
+        lo, hi = lo - 1, hi + 1
+    f.ax_range.set_ylim(lo - 3, hi + 3)
 
     if best is not None:
         snr, b, P, az, el, R = best
+
+        # angle spectrum scan: power out of the array when steered to each direction.
+        p_db = 10 * np.log10(P / max(float(np.max(P)), 1e-12) + 1e-12)
+        f.angle_image.set_data(p_db)
+        f.angle_image.set_clim(-30, 0)
+        if s.a.angle == "fft":
+            f.angle_image.set_extent([s.sin_axis[0], s.sin_axis[-1],
+                                      s.sin_axis[0], s.sin_axis[-1]])
+            f.angle_pick.set_data([np.sin(az) * np.cos(el)], [np.sin(el)])
+            f.ax_angle.set(xlabel="u = sin(azimuth) cos(elevation)",
+                           ylabel="v = sin(elevation)",
+                           title="FFT spatial spectrum, strongest detection")
+        else:
+            f.angle_image.set_extent([-60.5, 60.5, -30.5, 30.5])
+            f.angle_pick.set_data([np.degrees(az)], [np.degrees(el)])
+            f.ax_angle.set(xlabel="Azimuth (deg)", ylabel="Elevation (deg)",
+                           title=f"{s.a.angle.capitalize()} angle spectrum, strongest detection")
+
+        # beam pattern: weights fixed at the picked direction (az, el), then the
+        # response |w^H a(theta)|^2 to a wave arriving from each azimuth theta
+        # (same elevation). 0 dB = gain toward the steered direction.
         capon_db, conv_db = beam_patterns(R, az, el, s)
         f.beam_capon.set_ydata(capon_db)
         f.beam_conv.set_ydata(conv_db)
         f.beam_pick.set_data([az, az], [-40, 10])
-        f.ax_beam.set_title(f"Beam (dB) at {b * s.d['range_per_bin']:.2f} m, "
-                            f"az {np.degrees(az):.0f}°, cut at el {np.degrees(el):.0f}°", pad=12)
-        f.cap.set_data(10 * np.log10(P / P.max()))
-        f.cap_pick.set_data([np.degrees(az)], [np.degrees(el)])
-        f.ax_cap.set_title(f"Capon, strongest detection ({b * s.d['range_per_bin']:.2f} m)")
+        f.ax_beam.set_title(f"Beam steered to az {np.degrees(az):.0f}\u00b0, "
+                            f"el {np.degrees(el):.0f}\u00b0 ({b * s.d['range_per_bin']:.2f} m)",
+                            pad=12)
+    else:
+        # clear angle and beam plots when there are no detections this frame.
+        f.angle_image.set_data(np.zeros((32, 32)) if s.a.angle == "fft" else np.zeros(s.EL.shape))
+        f.angle_pick.set_data([], [])
+        f.beam_capon.set_ydata(np.full_like(s.beam_az, np.nan, dtype=float))
+        f.beam_conv.set_ydata(np.full_like(s.beam_az, np.nan, dtype=float))
+        f.beam_pick.set_data([], [])
+        if s.a.angle == "fft":
+            f.angle_image.set_extent([s.sin_axis[0], s.sin_axis[-1],
+                                      s.sin_axis[0], s.sin_axis[-1]])
+            f.ax_angle.set(xlabel="u = sin(azimuth) cos(elevation)",
+                           ylabel="v = sin(elevation)", title="FFT spatial spectrum")
+        else:
+            f.angle_image.set_extent([-60.5, 60.5, -30.5, 30.5])
+            f.ax_angle.set(xlabel="Azimuth (deg)", ylabel="Elevation (deg)",
+                           title=f"{s.a.angle.capitalize()} angle spectrum")
+        f.ax_beam.set_title("Array beam pattern (no detections)", pad=12)
 
-    f.title.set_text(f"Frame {n + 1} / {s.n_frames}   ·   {len(points)} points   ·   angle: {s.a.angle}")
-
+    f.title.set_text(f"Frame {n + 1} / {s.n_frames}   |   {len(points)} detections"
+                     f"   |   angle method: {s.a.angle}")
 
 def main():
     a = CONFIG
     s = setup(a)
+    if a.start < 0 or a.start >= s.n_frames:
+        raise SystemExit(f"start frame {a.start} is outside the recording (0 to {s.n_frames - 1})")
     f = make_figure(s)
     anim = FuncAnimation(f.fig, lambda n: draw(f, s, n), frames=range(a.start, s.n_frames),
                          interval=1000 / a.fps)

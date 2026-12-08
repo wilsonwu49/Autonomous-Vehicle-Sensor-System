@@ -14,7 +14,7 @@ from matplotlib.animation import FuncAnimation
 C = 299_792_458.0
 
 AOP_X = np.array([-1, -1, 0, 0, -3, -3, -2, -2, -1, -1, 0, 0])
-AOP_Y = {"ti": np.array([-1, 0, -1, 0, -3, -2, -3, -2, -3, -2, -3, -2])}
+AOP_Y = np.array([-1, 0, -1, 0, -3, -2, -3, -2, -3, -2, -3, -2])
 AOP_ROT = np.array([1, -1] * 6) 
 RANGE_CFAR = dict(mode="CASO", win=8, guard=4, threshold_db=15, cyclic=False)
 DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
@@ -35,6 +35,8 @@ CONFIG = SimpleNamespace(
     tx=1,
     tx_ids="0",              # TX antennas in chirp order
     frame_period_ms=40,
+
+    # these are optional overrides for after calibration
     range_per_bin=None,       # optional override in meters
     vel_per_bin=None,         # optional override in m/s; 0 means show Doppler bins
 
@@ -57,29 +59,39 @@ CONFIG = SimpleNamespace(
     save=None,                #  "point_cloud.mp4" or "point_cloud.gif"
 )
 
-
+# unit conversion and verification after input in the config struct for use in rest of script
 def derive(a):
-    d = {}
+    #safeguards
     if a.chirps % a.tx:
-        raise SystemExit(f"--chirps ({a.chirps}) must be divisible by --tx ({a.tx})")
+            raise SystemExit(f"chirps ({a.chirps}) must be divisible by tx ({a.tx})")
+    if a.chirps * T_c > a.frame_period_ms * 1e-3:
+            print("WARNING: chirps don't fit in the frame period; check frame period or chirp # (multiply it by tx)")
+    if a.samples / fs > a.ramp_end_us * 1e-6:
+            print("WARNING: ADC sampling time exceeds rampEndTime; check samples or ramp")
+    
     slope = a.slope * 1e12
     fs = a.fs_ksps * 1e3
     T_c = (a.idle_us + a.ramp_end_us) * 1e-6
     lam = C / (a.start_ghz * 1e9)
-    d["loops"] = a.chirps // a.tx
-    T_slow = T_c * a.tx
-    d["range_per_bin"] = C * fs / (2 * slope * a.samples)
-    d["vel_per_bin"] = lam / (2 * d["loops"] * T_slow)
-    if a.range_per_bin is not None:
-        d["range_per_bin"] = a.range_per_bin
-    if a.vel_per_bin is not None:
-        d["vel_per_bin"] = a.vel_per_bin
 
-    if a.chirps * T_c > a.frame_period_ms * 1e-3:
-        print("WARNING: chirps don't fit in the frame period; check --frame-period-ms")
-    if a.samples / fs > a.ramp_end_us * 1e-6:
-        print("WARNING: ADC sampling time exceeds rampEndTime; check --samples / --fs-ksps")
-    return d
+    loops = a.chirps // a.tx
+    T_slow = T_c * a.tx
+
+    # theoretical resolutions
+    range_theory = C * fs / (2 * slope * a.samples)
+    vel_theory = lam / (2 * loops * T_slow)
+
+    # experimentally calibrated resolutions, if available
+    range_cal = a.range_per_bin
+    vel_cal = a.vel_per_bin
+
+    return {
+        "loops": loops,
+        "range_theory": range_theory,
+        "vel_theory": vel_theory,
+        "range_per_bin": range_cal if range_cal is not None else range_theory,
+        "vel_per_bin": vel_cal if vel_cal is not None else vel_theory,
+    }
 
 
 def geometry(a):

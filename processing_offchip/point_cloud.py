@@ -13,10 +13,22 @@ AOP_ROT = np.array([1, -1] * 6)
 RANGE_CFAR = dict(mode="CASO", win=8, guard=4, threshold_db=15, cyclic=False)
 DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
 
-#current chipr makes it so the max speed is 2.6 and it will alias.
+#current chipr makes it so the max speed is 7.8m/s and it will alias.
 # shorter chirps/less idle time = faster unambig speed
+# res is 0.12m/s -> we dont need this type of resolution
 
 # currently, objects must be 10-15cm apart to be solved as seperate points
+# max range is 25m, we can stand to reduce it an trade it for resoultion.
+
+#solution = steeper slope or more samples
+
+# PROPOSED CONFIG: for 3 tx 
+#     samples=128,
+#     slope=100,
+#     idle_us=7,
+#     ramp_end_us=22,
+#     chirps=192,
+
 CONFIG = SimpleNamespace(
 
     file="12_4_recording.bin",

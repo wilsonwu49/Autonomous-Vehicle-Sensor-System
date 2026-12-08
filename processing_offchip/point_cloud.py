@@ -1,4 +1,3 @@
-import argparse
 import os
 from collections import deque
 from types import SimpleNamespace
@@ -14,6 +13,8 @@ AOP_ROT = np.array([1, -1] * 6)
 RANGE_CFAR = dict(mode="CASO", win=8, guard=4, threshold_db=15, cyclic=False)
 DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
 
+#current chipr makes it so the max speed is 2.6 and it will alias.
+# shorter chirps/less idle time = faster unambig speed
 CONFIG = SimpleNamespace(
 
     file="12_4_recording.bin",
@@ -44,7 +45,6 @@ CONFIG = SimpleNamespace(
     angle="capon",           # "bartlett", "capon", or "fft"
     clutter="off",           # "on" or "off"
     cov_frames=10,            # frames pooled for covariance estimation
-    y_layout="ti",
     edge_bins=5,
 
     # display / output
@@ -55,28 +55,29 @@ CONFIG = SimpleNamespace(
 )
 
 # unit conversion and verification after input in the config struct for use in rest of script
+# unit conversion and verification after input in the config struct for use in rest of script
 def derive(a):
-    #safeguards
-    if a.chirps % a.tx:
-            raise SystemExit(f"chirps ({a.chirps}) must be divisible by tx ({a.tx})")
-    if a.chirps * T_c > a.frame_period_ms * 1e-3:
-            print("WARNING: chirps don't fit in the frame period; check frame period or chirp # (multiply it by tx)")
-    if a.samples / fs > a.ramp_end_us * 1e-6:
-            print("WARNING: ADC sampling time exceeds rampEndTime; check samples or ramp")
-    
+    # convert configuration values into SI units before checking them
     slope = a.slope * 1e12
     fs = a.fs_ksps * 1e3
     T_c = (a.idle_us + a.ramp_end_us) * 1e-6
     lam = C / (a.start_ghz * 1e9)
 
+    if a.tx <= 0 or a.chirps % a.tx:
+        raise SystemExit(f"chirps ({a.chirps}) must be divisible by tx ({a.tx})")
+    if a.samples / fs > a.ramp_end_us * 1e-6:
+        print("WARNING: ADC sampling time exceeds rampEndTime; check samples or ramp")
+    if a.chirps * T_c > a.frame_period_ms * 1e-3:
+        print("WARNING: chirps don't fit in the frame period; check frame period or chirp count")
+    if a.angle not in ("fft", "bartlett", "capon"):
+        raise SystemExit("angle must be 'fft', 'bartlett', or 'capon'")
+
     loops = a.chirps // a.tx
     T_slow = T_c * a.tx
 
-    # theoretical resolutions
     range_theory = C * fs / (2 * slope * a.samples)
     vel_theory = lam / (2 * loops * T_slow)
 
-    # experimentally calibrated resolutions, if available
     range_cal = a.range_per_bin
     vel_cal = a.vel_per_bin
 
@@ -87,6 +88,7 @@ def derive(a):
         "range_per_bin": range_cal if range_cal is not None else range_theory,
         "vel_per_bin": vel_cal if vel_cal is not None else vel_theory,
     }
+
 
 def geometry(a):
     # AOP_X/Y/ROT hold all 12 virtual channels (3 TX x 4 RX), TX-major.
@@ -102,7 +104,7 @@ def geometry(a):
     if len(tx_ids) != a.tx:
         raise SystemExit(f"tx-ids lists {len(tx_ids)} TX but tx is {a.tx}")
     if len(set(tx_ids)) != len(tx_ids) or not all(0 <= t <= 2 for t in tx_ids):
-        raise SystemExit(f"--tx-ids must be distinct values from 0, 1, 2; got {tx_ids}")
+        raise SystemExit(f"tx-ids must be distinct values from 0, 1, 2; got {tx_ids}")
     idx = np.concatenate([np.arange(t * 4, t * 4 + 4) for t in tx_ids])
 
     return AOP_X[idx], AOP_Y[idx], AOP_ROT[idx]
@@ -304,15 +306,12 @@ def detect(power_db, s):
     d, b = np.nonzero(hit)
     return list(zip(d, b, p[d, b] - range_noise[d, b]))
 
-
 # 6. xyz
-
 def to_xyz(r, az, el):
     return r * np.cos(el) * np.sin(az), r * np.cos(el) * np.cos(az), r * np.sin(el)
 
 
 # full chain
-
 def point_cloud(frame, s):
     return process_frame(frame, s)[0]
 

@@ -35,14 +35,14 @@ CONFIG = SimpleNamespace(
 
     # capture configuration
     fs_ksps=10000,
-    samples=256,
+    samples=128,
     slope=60,                 # MHz/us
-    idle_us=100,
-    ramp_end_us=60,
+    idle_us=10,
+    ramp_end_us=20,
     start_ghz=60.0,
-    chirps=128,               # total chirps per frame (including TX cycles)
+    chirps=192,               # total chirps per frame (including TX cycles)
     rx=4,
-    tx=1,
+    tx=3,
     tx_ids="0",              # TX antennas in chirp order
     frame_period_ms=40,
 
@@ -101,7 +101,30 @@ def derive(a):
         "vel_theory": vel_theory,
         "range_per_bin": range_cal if range_cal is not None else range_theory,
         "vel_per_bin": vel_cal if vel_cal is not None else vel_theory,
+        # extra values for print_params()
+        "T_c": T_c,                                   # time per chirp (s)
+        "lam": lam,                                   # wavelength (m) from start_ghz
+        "bandwidth": slope * a.samples / fs,          # sampled bandwidth B (Hz)
+        "range_max": C * fs / (2 * slope),            # = samples * range bin
+        "vel_max": lam / (4 * T_c * a.tx),            # +/- unambiguous velocity
+        "active_ms": a.chirps * T_c * 1e3,            # chirping time per frame (ms)
     }
+
+def print_params(a, d):
+    rb, vb = d["range_per_bin"], d["vel_per_bin"]
+    print("radar parameters")
+    print(f"  chirp time T_c      {d['T_c'] * 1e6:8.1f} us   (idle {a.idle_us} + ramp end {a.ramp_end_us})")
+    print(f"  loops per frame     {d['loops']:8d}      ({a.chirps} chirps / {a.tx} TX)")
+    print(f"  active frame time   {d['active_ms']:8.2f} ms   of {a.frame_period_ms} ms frame period")
+    print(f"  sampled bandwidth   {d['bandwidth'] / 1e9:8.3f} GHz")
+    print(f"  range bin           {rb * 100:8.2f} cm"
+          + ("" if a.range_per_bin is None else f"   (override; theory {d['range_theory'] * 100:.2f} cm)"))
+    print(f"  max range           {d['range_max']:8.2f} m    (~90% usable: {0.9 * d['range_max']:.1f} m)")
+    print(f"  velocity bin        {vb:8.3f} m/s"
+          + ("" if a.vel_per_bin is None else f"  (override; theory {d['vel_theory']:.3f} m/s)"))
+    print(f"  max velocity      +/-{d['vel_max']:7.2f} m/s  ({d['vel_max'] * 3.6:.1f} km/h)")
+    print(f"  separable targets   ~{1.4 * rb * 100:.0f} cm in range, ~{1.4 * vb:.2f} m/s in velocity "
+          f"(Hamming window, ~1.4 bins)")
 
 
 def geometry(a):
@@ -587,6 +610,7 @@ def draw(f, s, n):
 def main():
     a = CONFIG
     s = setup(a)
+    print_params(a, s.d)
     if a.start < 0 or a.start >= s.n_frames:
         raise SystemExit(f"start frame {a.start} is outside the recording (0 to {s.n_frames - 1})")
     f = make_figure(s)

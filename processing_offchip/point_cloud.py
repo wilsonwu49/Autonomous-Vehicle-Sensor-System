@@ -410,7 +410,7 @@ def make_figure(s):
     v_axis = (np.arange(loops) - loops // 2) * step
     ranges = np.arange(s.a.samples) * s.d["range_per_bin"]
     v_label = "Radial velocity (m/s)" if vel else "Doppler bin"
-    color = dict(cmap="Blues", vmin=0, vmax=50, edgecolors="k")
+    color = dict(cmap="viridis", vmin=0, vmax=50, edgecolors="k")
 
     fig = plt.figure(figsize=(18, 10))
     lay = fig.add_gridspec(2, 3)
@@ -448,7 +448,7 @@ def make_figure(s):
     f.ax_rd = fig.add_subplot(lay[1, 0])
     f.heat = f.ax_rd.imshow(
         np.zeros((s.a.samples, loops)), origin="lower", aspect="auto",
-        cmap="Blues",
+        cmap="viridis",
         extent=[v_axis[0] - step / 2, v_axis[-1] + step / 2, 0, rmax]
     )
     f.circles = f.ax_rd.scatter(

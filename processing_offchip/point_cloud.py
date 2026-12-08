@@ -93,22 +93,24 @@ def derive(a):
         "vel_per_bin": vel_cal if vel_cal is not None else vel_theory,
     }
 
-
 def geometry(a):
     # AOP_X/Y/ROT hold all 12 virtual channels (3 TX x 4 RX), TX-major.
-    # Keep only the 4-channel block of each TX that was used, in chirp order.
+    # keep only the 4-channel block of each TX that was used, in chirp order
+    
+    # safeguards
     try:
         tx_ids = [int(t) for t in a.tx_ids.split(",")]
     except ValueError:
-        raise SystemExit(f"--tx-ids must be comma-separated integers, got '{a.tx_ids}'")
+        raise SystemExit(f"tx-ids must be comma-separated integers, got '{a.tx_ids}'")
     if a.rx != 4:
-        raise SystemExit("MIMO geometry assumes --rx 4")
+        raise SystemExit("MIMO geometry assumes rx 4!")
     if len(tx_ids) != a.tx:
-        raise SystemExit(f"--tx-ids lists {len(tx_ids)} TX but --tx is {a.tx}")
+        raise SystemExit(f"tx-ids lists {len(tx_ids)} TX but tx is {a.tx}")
     if len(set(tx_ids)) != len(tx_ids) or not all(0 <= t <= 2 for t in tx_ids):
         raise SystemExit(f"--tx-ids must be distinct values from 0, 1, 2; got {tx_ids}")
     idx = np.concatenate([np.arange(t * 4, t * 4 + 4) for t in tx_ids])
-    return AOP_X[idx], AOP_Y[a.y_layout][idx], AOP_ROT[idx]
+
+    return AOP_X[idx], AOP_Y[idx], AOP_ROT[idx]
 
 
 def steering_vector(az_deg, el_deg, x, y):

@@ -19,43 +19,43 @@ AOP_ROT = np.array([1, -1] * 6)
 RANGE_CFAR = dict(mode="CASO", win=8, guard=4, threshold_db=15, cyclic=False)
 DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
 
-# settings
-def parse_args():
-    p = argparse.ArgumentParser(description="Radar point cloud, MIMO")
-    p.add_argument("file", nargs="?", default="adc_data_12_1_multiple_rx.bin")
-    g = p.add_argument_group("capture config")
-    g.add_argument("--fs-ksps", type=float, default=10000)
-    g.add_argument("--samples", type=int, default=256)
-    g.add_argument("--slope", type=float, default=60)
-    g.add_argument("--idle-us", type=float, default=100)
-    g.add_argument("--ramp-end-us", type=float, default=60)
-    g.add_argument("--start-ghz", type=float, default=60.0)
-    g.add_argument("--chirps", type=int, default=128)
-    g.add_argument("--rx", type=int, default=4)
-    g.add_argument("--tx", type=int, default=2)
-    g.add_argument("--tx-ids", default="0,1",
-                   help="which TX antennas (0,1,2) are in the capture, in chirp order, e.g. 0,1 or 0,2")
-    g.add_argument("--frame-period-ms", type=float, default=40)
-    g.add_argument("--range-per-bin", type=float, default=None, help="override, m")
-    g.add_argument("--vel-per-bin", type=float, default=None, help="override, m/s (0 = unknown, use bins)")
+CONFIG = SimpleNamespace(
 
-    g = p.add_argument_group("file layout")
-    g.add_argument("--iq-order", choices=["qi", "iq", "lanes", "lane1"], default="lanes") 
-    g.add_argument("--rx-layout", choices=["noninterleaved", "interleaved"], default="noninterleaved")
-    g.add_argument("--skip", type=int, default=0, help="frames to skip at the start of the file")
+    file="12_4_recording.bin",
 
-    g = p.add_argument_group("processing")
-    g.add_argument("--angle", choices=["capon", "fft"], default="capon")
-    g.add_argument("--clutter", choices=["on", "off"], default="on", help="remove static returns")
-    g.add_argument("--capon-frames", type=int, default=1, help="frames pooled into each Capon covariance")
-    g.add_argument("--y-layout", choices=["og", "ti"], default="ti")
-    g.add_argument("--edge-bins", type=int, default=5)
+    # capture configuration
+    fs_ksps=10000,
+    samples=256,
+    slope=60,                 # MHz/us
+    idle_us=100,
+    ramp_end_us=60,
+    start_ghz=60.0,
+    chirps=128,               # total chirps per frame (including TX cycles)
+    rx=4,
+    tx=1,
+    tx_ids="0",              # TX antennas in chirp order
+    frame_period_ms=40,
+    range_per_bin=None,       # optional override in meters
+    vel_per_bin=None,         # optional override in m/s; 0 means show Doppler bins
 
-    g = p.add_argument_group("display")
-    g.add_argument("--start", type=int, default=0, help="first frame shown")
-    g.add_argument("--fps", type=float, default=20)
-    g.add_argument("--save", default=None, help="save video (.mp4 or .gif) instead of showing")
-    return p.parse_args()
+    #file layout
+    iq_order="lanes",        # "qi", "iq", "lanes", or "lane1"
+    rx_layout="noninterleaved",  # "noninterleaved" or "interleaved"
+    skip=0,                   # number of frames to skip at start of file
+
+    # processing
+    angle="capon",           # "bartlett", "capon", or "fft"
+    clutter="off",           # "on" or "off"
+    cov_frames=10,            # frames pooled for covariance estimation
+    y_layout="ti",
+    edge_bins=5,
+
+    # display / output
+    polar="scan",            # "scan" or "pattern"
+    start=0,                  # first frame to display
+    fps=20,
+    save=None,                #  "point_cloud.mp4" or "point_cloud.gif"
+)
 
 
 def derive(a):
@@ -413,7 +413,7 @@ def draw(f, s, n):
 
 
 def main():
-    a = parse_args()
+    a = CONFIG
     s = setup(a)
     f = make_figure(s)
     anim = FuncAnimation(f.fig, lambda n: draw(f, s, n), frames=range(a.start, s.n_frames),

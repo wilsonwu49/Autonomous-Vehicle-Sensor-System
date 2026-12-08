@@ -10,6 +10,8 @@ import socket
 import logging
 import os
 
+#DCA setup code adapted from: https://github.com/hiranaz/Real-Time-Raw-ADC-Data-Processing-and-Visualization-Tool-for-TI-mmWave-Radar
+
 CLI_PORT = 'COM3'
 CFG_FILE = 'C:/Users/Chris/Desktop/dca_code/test.cfg'
 

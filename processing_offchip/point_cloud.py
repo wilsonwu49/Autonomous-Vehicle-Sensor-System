@@ -96,7 +96,7 @@ def derive(a):
 def geometry(a):
     # AOP_X/Y/ROT hold all 12 virtual channels (3 TX x 4 RX), TX-major.
     # keep only the 4-channel block of each TX that was used, in chirp order
-    
+
     # safeguards
     try:
         tx_ids = [int(t) for t in a.tx_ids.split(",")]
@@ -112,43 +112,48 @@ def geometry(a):
 
     return AOP_X[idx], AOP_Y[idx], AOP_ROT[idx]
 
-
-def steering_vector(az_deg, el_deg, x, y):
-    az = np.deg2rad(np.asarray(az_deg)).ravel()
-    el = np.deg2rad(np.asarray(el_deg)).ravel()
-    u = np.sin(az) * np.cos(el)
-    v = np.sin(el)
-    return np.exp(1j * np.pi * (x[:, None] * u[None, :] + y[:, None] * v[None, :])).astype(np.complex64)
-
-
 def setup(a):
     d = derive(a)
     X, Y, rot = geometry(a)
     pad = 2 if a.iq_order == "lane1" else 1
     frame_bytes = 4 * a.samples * a.chirps * a.rx * pad
+    # define grid for scannign across angles
     az_grid = np.arange(-60, 61, 1.0)
     el_grid = np.arange(-30, 31, 1.0)
     AZ, EL = np.meshgrid(az_grid, el_grid)
+
+    # an object containing the calcukated + required info for processing
     return SimpleNamespace(
+        #og config, derived config, antenna geomtry
         a=a, d=d, X=X, Y=Y, w=rot.astype(np.complex64),
+
+        #raw data -> memmap allows me to not have t load it all into ram
         frame_bytes=frame_bytes,
         raw=np.memmap(a.file, dtype=np.int16, mode="r"),
         n_frames=os.path.getsize(a.file) // frame_bytes - a.skip,
+
+        # angle grids, steering vector
         az_grid=az_grid, el_grid=el_grid, AZ=AZ, EL=EL,
         A=steering_vector(AZ, EL, X, Y),
+
+        #non capon angle stuff
         sin_axis=2 * np.fft.fftshift(np.fft.fftfreq(32)),
         beam_az=np.arange(-90, 90.5, 0.5),
+
+        #capon covariance history: the queue is the size of a.capon frames
         history=deque(maxlen=max(1, a.capon_frames)),
     )
 
-
-# 1. read one frame
-
+# 1. read a frame
+# input: the outputfrom setup for s, and 
 def load_frame(s, n):
     a = s.a
     words = s.frame_bytes // 2
     start = words * (a.skip + n)
     raw = np.asarray(s.raw[start:start + words], dtype=np.float32)
+
+    # read according to iq order 
+    # REMOVE WHEN THIS IS SOLIDIFIED PERMANENTLY
     if a.iq_order == "lane1":
         p = raw[0::2].reshape(-1, 2)
         iq = p[:, 0] + 1j * p[:, 1]
@@ -168,32 +173,108 @@ def load_frame(s, n):
         return iq.reshape(a.chirps, a.rx, a.samples)
     return iq.reshape(a.chirps, a.samples, a.rx).transpose(0, 2, 1)
 
+# 2, 3 range-Doppler
 
-# 2-6. range-Doppler
-
+#reshapes radar cube 
 def to_virtual(frame, s):
     x = frame.reshape(s.d["loops"], s.a.tx * s.a.rx, s.a.samples)
     return x * s.w[None, :, None]
 
-
 def range_fft(x):
     return np.fft.fft(x * np.hamming(x.shape[2]), axis=2)
 
-
+# removes signal components that remain approximately constant across chirps, 
+# such as reflections from stationary objects
+# besr used for moving objects, as it removes them. when calibrating range, turn off.
 def clutter_removal(rfft):
     return rfft - rfft.mean(axis=0, keepdims=True)
-
 
 def doppler_fft(rfft):
     windowed = rfft * np.hamming(rfft.shape[0])[:, None, None]
     return np.fft.fftshift(np.fft.fft(windowed, axis=0), axes=0)
 
-
+# produces the heat map from the doppler fft radar cube
+# collapses the data across virtual antennas for visualization
 def detection_matrix(rd):
     return np.mean(20 * np.log10(np.abs(rd) + 1e-12), axis=1)
 
 
-# 7. CFAR
+# 4. angle 
+
+# calculates the expected phase response of every radar antenna element for a 
+# signal arriving from a particular azimuth and elevation angle, or a grid of them
+# returns: complex valued matrix whre aach column is a steering vector for one particular directio
+def steering_vector(az_deg, el_deg, x, y):
+    az = np.deg2rad(np.asarray(az_deg)).ravel()
+    el = np.deg2rad(np.asarray(el_deg)).ravel()
+    u = np.sin(az) * np.cos(el)
+    v = np.sin(el)
+    return np.exp(1j * np.pi * (x[:, None] * u[None, :] + y[:, None] * v[None, :])).astype(np.complex64)
+
+# phase correction for each virtual antenna based on the Doppler bin being processed
+# they fire at diff times -> diff phase accumulates for moving targets -> need to align them for angle estimation
+
+# WORKS FOR TDM not simultaneous firing
+def doppler_phase(d, s):
+    loops = s.d["loops"]
+    tx = np.repeat(np.arange(s.a.tx), s.a.rx)
+    return np.exp(-2j * np.pi * (d - loops // 2) * tx / (loops * s.a.tx)).astype(np.complex64)
+
+
+# fft method for angle estimation : this will be the worst, it is a spatial fft (in essence 12 point)
+# this is mostly for comparison
+def fft_angle(values, s):
+    rows, cols = s.Y - s.Y.min(), s.X - s.X.min()
+    grid = np.zeros((rows.max() + 1, cols.max() + 1), dtype=complex)
+    grid[rows, cols] = values
+    spectrum = np.abs(np.fft.fftshift(np.fft.fft2(grid, s=(32, 32))))
+    row, col = np.unravel_index(np.argmax(spectrum), spectrum.shape)
+    el = np.arcsin(s.sin_axis[row])
+    az = np.arcsin(np.clip(s.sin_axis[col] / np.cos(el), -1, 1))
+    return az, el
+
+# capon method for angle estimation
+# uses the correlations between antenna measurements to suppress interference 
+# and noise while preserving signals arriving from a tested direction.
+
+# returns a 2D array aach element represents the capon response for one elevation/azimuth combination
+def capon_spectrum(snaps, s):
+    R = snaps @ snaps.conj().T / snaps.shape[1]
+    R += 1e-3 * np.trace(R).real / len(R) * np.eye(len(R))
+    denom = np.sum(s.A.conj() * np.linalg.solve(R, s.A), axis=0).real
+    return (1.0 / np.maximum(denom, 1e-12)).reshape(s.EL.shape), R
+
+
+# evalutes possible peaks in capon or bartlett spectrum based on neighbords and the floordb.
+def local_peaks(P, floor_db=10):
+    padded = np.pad(P, 1, constant_values=-np.inf)
+    h, w = P.shape
+    neighbors = np.max([padded[1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
+                        for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (0, 0)], axis=0)
+    keep = (P >= neighbors) & (P >= P.max() / 10 ** (floor_db / 10))
+    return list(zip(*np.nonzero(keep)))
+
+
+def capon_angle(snaps, guess, s):
+    P, R = capon_spectrum(snaps, s)
+    g_az, g_el = np.degrees(guess)
+    r, c = min(local_peaks(P), key=lambda rc: (s.AZ[rc] - g_az) ** 2 + (s.EL[rc] - g_el) ** 2)
+    return np.radians(s.AZ[r, c]), np.radians(s.EL[r, c]), P, R
+
+
+def beam_patterns(R, az, el, s):
+    # Gain of the beamformer weights steered at (az, el), swept across azimuth at that elevation.
+    #   Capon:        w = R^-1 a0 / (a0^H R^-1 a0)  -> unit gain at a0, nulls on other energy in R
+    #   conventional: w = a0 / N                    -> plain delay-and-sum beam, same direction
+    a0 = steering_vector(np.degrees(az), np.degrees(el), s.X, s.Y)[:, 0]
+    A = steering_vector(s.beam_az, np.full_like(s.beam_az, np.degrees(el)), s.X, s.Y)
+    w_capon = np.linalg.solve(R, a0)
+    w_capon /= a0.conj() @ w_capon
+    w_conv = a0 / len(a0)
+    to_db = lambda w: 10 * np.log10(np.abs(w.conj() @ A) ** 2 + 1e-12)
+    return to_db(w_capon), to_db(w_conv)
+
+# 5. CFAR
 
 def cfar_noise(m, mode, win, guard, cyclic, axis=-1, **_):
     m = np.moveaxis(np.asarray(m, dtype=np.float64), axis, -1)
@@ -231,57 +312,7 @@ def detect(power_db, s):
 
 # 8. angle
 
-def doppler_phase(d, s):
-    loops = s.d["loops"]
-    tx = np.repeat(np.arange(s.a.tx), s.a.rx)
-    return np.exp(-2j * np.pi * (d - loops // 2) * tx / (loops * s.a.tx)).astype(np.complex64)
 
-
-def fft_angle(values, s):
-    rows, cols = s.Y - s.Y.min(), s.X - s.X.min()
-    grid = np.zeros((rows.max() + 1, cols.max() + 1), dtype=complex)
-    grid[rows, cols] = values
-    spectrum = np.abs(np.fft.fftshift(np.fft.fft2(grid, s=(32, 32))))
-    row, col = np.unravel_index(np.argmax(spectrum), spectrum.shape)
-    el = np.arcsin(s.sin_axis[row])
-    az = np.arcsin(np.clip(s.sin_axis[col] / np.cos(el), -1, 1))
-    return az, el
-
-
-def capon_spectrum(snaps, s):
-    R = snaps @ snaps.conj().T / snaps.shape[1]
-    R += 1e-3 * np.trace(R).real / len(R) * np.eye(len(R))
-    denom = np.sum(s.A.conj() * np.linalg.solve(R, s.A), axis=0).real
-    return (1.0 / np.maximum(denom, 1e-12)).reshape(s.EL.shape), R
-
-
-def local_peaks(P, floor_db=10):
-    padded = np.pad(P, 1, constant_values=-np.inf)
-    h, w = P.shape
-    neighbors = np.max([padded[1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
-                        for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dy, dx) != (0, 0)], axis=0)
-    keep = (P >= neighbors) & (P >= P.max() / 10 ** (floor_db / 10))
-    return list(zip(*np.nonzero(keep)))
-
-
-def capon_angle(snaps, guess, s):
-    P, R = capon_spectrum(snaps, s)
-    g_az, g_el = np.degrees(guess)
-    r, c = min(local_peaks(P), key=lambda rc: (s.AZ[rc] - g_az) ** 2 + (s.EL[rc] - g_el) ** 2)
-    return np.radians(s.AZ[r, c]), np.radians(s.EL[r, c]), P, R
-
-
-def beam_patterns(R, az, el, s):
-    # Gain of the beamformer weights steered at (az, el), swept across azimuth at that elevation.
-    #   Capon:        w = R^-1 a0 / (a0^H R^-1 a0)  -> unit gain at a0, nulls on other energy in R
-    #   conventional: w = a0 / N                    -> plain delay-and-sum beam, same direction
-    a0 = steering_vector(np.degrees(az), np.degrees(el), s.X, s.Y)[:, 0]
-    A = steering_vector(s.beam_az, np.full_like(s.beam_az, np.degrees(el)), s.X, s.Y)
-    w_capon = np.linalg.solve(R, a0)
-    w_capon /= a0.conj() @ w_capon
-    w_conv = a0 / len(a0)
-    to_db = lambda w: 10 * np.log10(np.abs(w.conj() @ A) ** 2 + 1e-12)
-    return to_db(w_capon), to_db(w_conv)
 
 
 # 9. xyz

@@ -1,8 +1,3 @@
-# python radar_mimo.py <capture.bin> [--start N] [--angle capon|fft] [--clutter on|off] [--capon-frames N] [--fps F] [--save out.mp4|out.gif]
-#   capture: --chirps --samples --slope --fs-ksps --idle-us --ramp-end-us --start-ghz --tx --tx-ids --rx --frame-period-ms --range-per-bin --vel-per-bin
-#   file:    --iq-order qi|iq|lanes|lane1  --rx-layout noninterleaved|interleaved  --skip N
-#   other:   --y-layout yours|ti  --edge-bins N  --help
-
 import argparse
 import os
 from collections import deque
@@ -56,7 +51,7 @@ CONFIG = SimpleNamespace(
     polar="scan",            # "scan" or "pattern"
     start=0,                  # first frame to display
     fps=20,
-    save=None,                #  "point_cloud.mp4" or "point_cloud.gif"
+    save=None,                #  "point_cloud.mp4", none to just display"
 )
 
 # unit conversion and verification after input in the config struct for use in rest of script
@@ -310,12 +305,7 @@ def detect(power_db, s):
     return list(zip(d, b, p[d, b] - range_noise[d, b]))
 
 
-# 8. angle
-
-
-
-
-# 9. xyz
+# 6. xyz
 
 def to_xyz(r, az, el):
     return r * np.cos(el) * np.sin(az), r * np.cos(el) * np.cos(az), r * np.sin(el)
@@ -464,10 +454,9 @@ def main():
     anim = FuncAnimation(f.fig, lambda n: draw(f, s, n), frames=range(a.start, s.n_frames),
                          interval=1000 / a.fps)
     if a.save:
-        if not a.save.lower().endswith(".gif"):
-            import imageio_ffmpeg
-            plt.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
-        anim.save(a.save, fps=a.fps)
+        import imageio_ffmpeg
+        plt.rcParams["animation.ffmpeg_path"] = imageio_ffmpeg.get_ffmpeg_exe()
+        anim.save(a.save, fps=a.fps, writer="ffmpeg")
     else:
         plt.show()
 

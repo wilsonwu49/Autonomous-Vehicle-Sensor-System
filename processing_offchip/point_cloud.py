@@ -34,13 +34,13 @@ CONFIG = SimpleNamespace(
     file="12_4_recording.bin",
 
     # capture configuration
-    fs_ksps=10000,
+    fs_ksps=12499,
     samples=128,
     slope=60,                 # MHz/us
-    idle_us=10,
-    ramp_end_us=20,
+    idle_us=12,
+    ramp_end_us=18.25,
     start_ghz=60.0,
-    chirps=192,               # total chirps per frame (including TX cycles)
+    chirps=384,               # total chirps per frame (including TX cycles)
     rx=4,
     tx=3,
     tx_ids="0",              # TX antennas in chirp order

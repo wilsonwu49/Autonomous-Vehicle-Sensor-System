@@ -13,25 +13,9 @@ AOP_ROT = np.array([1, -1] * 6)
 RANGE_CFAR = dict(mode="CASO", win=8, guard=4, threshold_db=15, cyclic=False)
 DOPPLER_CFAR = dict(mode="CA", win=4, guard=2, threshold_db=15, cyclic=True)
 
-#current chipr makes it so the max speed is 7.8m/s and it will alias.
-# shorter chirps/less idle time = faster unambig speed
-# res is 0.12m/s -> we dont need this type of resolution
-
-# currently, objects must be 10-15cm apart to be solved as seperate points
-# max range is 25m, we can stand to reduce it an trade it for resoultion.
-
-#solution = steeper slope or more samples
-
-# PROPOSED CONFIG: for 3 tx 
-#     samples=128,
-#     slope=100,
-#     idle_us=7,
-#     ramp_end_us=22,
-#     chirps=192,
-# lowers range to 15m with 11.7cm bins, veloc to 14.4m with 0.45m/s
 CONFIG = SimpleNamespace(
 
-    file="12_4_recording.bin",
+    file="10ft.bin",
 
     # capture configuration
     fs_ksps=12499,
@@ -44,7 +28,7 @@ CONFIG = SimpleNamespace(
     rx=4,
     tx=3,
     tx_ids="0",              # TX antennas in chirp order
-    frame_period_ms=40,
+    frame_period_ms=33.3,
 
     # these are optional overrides for after calibration
     range_per_bin=None,       # optional override in meters
@@ -53,16 +37,16 @@ CONFIG = SimpleNamespace(
     #file layout
     iq_order="lanes",        # "qi", "iq", "lanes", or "lane1"
     rx_layout="noninterleaved",  # "noninterleaved" or "interleaved"
-    skip=0,                   # number of frames to skip at start of file
+    skip=10,                   # number of frames to skip at start of file
 
     # processing
     angle="capon",           # "bartlett", "capon", or "fft"
     clutter="off",           # "on" or "off"
-    cov_frames=10,            # frames pooled for covariance estimation
-    edge_bins=10,
+    cov_frames=15,            # frames pooled for covariance estimation
+    edge_bins=5,
 
     # display / output
-    polar="scan",            # "scan" or "pattern"
+    polar="pattern",            # "scan" or "pattern"
     start=0,                  # first frame to display
     fps=20,
     save=None,                #  "point_cloud.mp4", none to just display"

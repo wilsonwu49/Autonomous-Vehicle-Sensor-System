@@ -7,6 +7,10 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 
+# TODO: adjust point cloud axis relative to radar + as defined by camera team
+# add calibration values after testing 
+# split this script into sep. files for modularity/ease
+
 C = 299_792_458.0
 
 # geometry of 12-element virtual array of TI AWR6843AOP (3 TX x 4 RX, TX-major)
